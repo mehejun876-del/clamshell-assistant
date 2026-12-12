@@ -374,3 +374,13 @@ func hashSession(_ s: String) -> String {
 
 /// Fixed choices for the optional timed stop (hours); 0 = off.
 let autoStopChoices = [0, 1, 2, 4, 8]
+
+// MARK: - Timed stop: sleep now (2.1.9)
+
+/// 定时停止后的「立即休眠」只在到点后这段时间内有效：错过的截止时间（睡眠、关机期间）
+/// 或迟迟未能恢复睡眠设置，都不会在之后某个时刻突然休眠。
+let timedSleepWindow: TimeInterval = 120
+func timedSleepFresh(since: Date, now: Date) -> Bool {
+    let d = now.timeIntervalSince(since)
+    return d >= 0 && d <= timedSleepWindow
+}

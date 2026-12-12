@@ -19,7 +19,15 @@ else
   cp prebuilt/reminal-1.4.1-darwin-arm64 build/reminal
 fi
 chmod 755 build/reminal
-swiftc -O -target arm64-apple-macosx14.0 $SRC/native/reminal-capture/main.swift -o build/reminal-capture
+if [[ -f $SRC/native/reminal-capture/main.swift ]]; then
+  swiftc -O -target arm64-apple-macosx14.0 $SRC/native/reminal-capture/main.swift -o build/reminal-capture
+elif [[ -n "$REMINAL_CAPTURE_BIN" ]]; then
+  echo "未找到 reminal-capture 源码：使用 REMINAL_CAPTURE_BIN=$REMINAL_CAPTURE_BIN"
+  cp "$REMINAL_CAPTURE_BIN" build/reminal-capture
+else
+  echo "缺少 $SRC/native/reminal-capture/main.swift；可用 REMINAL_CAPTURE_BIN 指向同源二进制"; exit 1
+fi
+chmod 755 build/reminal-capture
 swiftc -Osize -wmo -target arm64-apple-macosx14.0 $APP_SOURCES -o build/ClamshellAssistant -Xlinker -dead_strip
 swiftc -Osize -wmo -target arm64-apple-macosx14.0 $HELPER_SOURCES -o build/clamshell-helper -Xlinker -dead_strip
 strip -x build/ClamshellAssistant build/clamshell-helper
@@ -35,7 +43,11 @@ mv -f build/ClamshellAssistant "$APP/Contents/MacOS/ClamshellAssistant"
 mv -f build/clamshell-helper "$APP/Contents/MacOS/clamshell-helper"
 mv -f build/reminal build/reminal-capture "$APP/Contents/Resources/reminal/"
 cp LICENSE THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
-cp ThirdParty/Reminal-LICENSE ThirdParty/NOTICE "$APP/Contents/Resources/ThirdParty/"
+LIC=ThirdParty/Reminal-LICENSE
+[[ -f $LIC ]] || LIC="${REMINAL_LICENSE_FILE:-}"
+[[ -n "$LIC" && -f "$LIC" ]] || { echo "缺少 ThirdParty/Reminal-LICENSE；可用 REMINAL_LICENSE_FILE 指定"; exit 1; }
+cp "$LIC" "$APP/Contents/Resources/ThirdParty/Reminal-LICENSE"
+cp ThirdParty/NOTICE "$APP/Contents/Resources/ThirdParty/"
 codesign --force --sign - "$APP/Contents/Resources/reminal/reminal" "$APP/Contents/Resources/reminal/reminal-capture" "$APP/Contents/MacOS/clamshell-helper"
 codesign --force --sign - "$APP"
 echo "已构建：$APP"
