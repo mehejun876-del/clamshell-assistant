@@ -506,6 +506,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var suppressed = false          // the user switched AI keep-awake off: no automatic re-enable until this batch ends
     var wasAutoAwake = false        // AI smart mode was the reason keep-awake was on at the last evaluation
     var sleepCheckPending = false   // AI just released keep-awake: sleep now if the lid is closed and nobody is there
+    var timedSleepAt: Date?         // the timed stop fired on time: sleep once SleepDisabled is back to 0 (expires, see timedSleepFresh)
     var lastWant: Bool?             // a new target gets a fresh automatic-restore budget
     var guardProcess: Process?, guardInput: Pipe?
     #if SELFTEST
@@ -1111,14 +1112,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let n = clock()
         if let at = autoStopAt, n >= at {
             autoStopAt = nil
-            if intent == true { intent = false; autoFixes = []; note = nil; EventLog.write("timed stop") }
+            if intent == true {
+                intent = false; autoFixes = []; note = nil
+                // 只在按时到点时立即休眠；睡眠/关机期间错过的截止时间（醒来或启动时才处理）只关闭、不休眠。
+                if timedSleepFresh(since: at, now: n) { timedSleepAt = n; EventLog.write("timed stop") }
+                else { timedSleepAt = nil; EventLog.write("timed stop (deadline passed while asleep/off; no sleep)") }
+            }
         }
         tracker.prune(now: n)
         // A batch the user switched off is over once no task is left; its buffer is skipped too.
         if suppressed && !tracker.keepsAwake(now: n) { suppressed = false; tracker.clearIdle() }
         let d = decision
         if d.want != lastWant { lastWant = d.want; autoFixes = []; note = nil }
-        if d.want == true { sleepCheckPending = false }
+        if d.want == true { sleepCheckPending = false; timedSleepAt = nil }
         else if wasAutoAwake && d.hold == .smartIdle { sleepCheckPending = true }
         wasAutoAwake = d.want == true && d.auto
         reconcileIfNeeded()
@@ -1131,7 +1137,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// AI smart mode has just released keep-awake after the last task. With the lid closed and
     /// nobody at the Mac, put it to sleep now. Both are read once, here; nothing is polled.
     func sleepIfDone() {
-        guard sleepCheckPending, !busy, lastError == nil, let s = current, s.matches(false) else { return }
+        guard !busy, lastError == nil, let s = current, s.matches(false) else { return }
+        // 立即休眠：定时停止到点、睡眠设置已确认恢复后执行，不看盖子和空闲时间（用户主动设的倒计时）。
+        if let armed = timedSleepAt {
+            timedSleepAt = nil
+            if timedSleepFresh(since: armed, now: clock()) {
+                sleepCheckPending = false
+                EventLog.write("timed stop: countdown finished; sleeping now")
+                worker.async {
+                    let r = self.run("/usr/bin/pmset", ["sleepnow"])
+                    if r.0 != 0 { DispatchQueue.main.async { EventLog.write("timed stop: pmset sleepnow failed (\(r.0)) \(r.1)") } }
+                }
+                return
+            }
+            EventLog.write("timed stop: restoring sleep took too long; sleep skipped")
+        }
+        guard sleepCheckPending else { return }
         sleepCheckPending = false
         guard lidReader() == true, (idleReader() ?? 0) >= 60 else { return }
         EventLog.write("smart: all agent tasks finished with the lid closed; sleeping now")
@@ -1326,7 +1347,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         let previous = intent
-        intent = snapshot.toggleEnables; autoFixes = []; note = nil
+        intent = snapshot.toggleEnables; autoFixes = []; note = nil; timedSleepAt = nil
         lastWant = snapshot.toggleEnables
         setMode(snapshot.toggleEnables, previous: previous)
         scheduleDeadline()

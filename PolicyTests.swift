@@ -351,5 +351,13 @@ func runPolicyTests(_ expect: (Bool, String) -> Void) {
     expect(size <= 2000 + 200, "log size is capped (\(size) bytes)")
     EventLog.limit = oldLimit
     try? fm.removeItem(atPath: logPath); try? fm.removeItem(atPath: logPath + ".1")
+
+    // ---- Timed stop: sleep now (2.1.9) ---------------------------------------------
+    do {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        expect(timedSleepFresh(since: t0, now: t0.addingTimeInterval(1)) && timedSleepFresh(since: t0, now: t0.addingTimeInterval(120)), "timed sleep: an on-time deadline sleeps")
+        expect(!timedSleepFresh(since: t0, now: t0.addingTimeInterval(121)) && !timedSleepFresh(since: t0, now: t0.addingTimeInterval(3600)), "timed sleep: a deadline missed while asleep/off never sleeps")
+        expect(!timedSleepFresh(since: t0, now: t0.addingTimeInterval(-5)), "timed sleep: a future deadline is not due")
+    }
 }
 #endif

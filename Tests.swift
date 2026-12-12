@@ -413,6 +413,7 @@ func runSelfTests(_ c: Controller) {
                     (wait, {
                         check(c.current == on && writes == 1, "restored only the changed part")
                         let one = NSMenuItem(); one.tag = 1
+                        sleeps = 0
                         c.setAutoStop(one)
                         check(c.autoStopAt != nil && c.policyTimer != nil, "timed stop arms a single timer")
                         advance(3601); c.settleAnimation(); c.deadlineFired()
@@ -420,6 +421,8 @@ func runSelfTests(_ c: Controller) {
                     }),
                     (wait, {
                         check(c.current == off && c.policyTimer == nil, "after the timed stop nothing is pending")
+                        c.worker.sync {}
+                        check(sleeps == 1 && c.timedSleepAt == nil, "timed stop ends with exactly one pmset sleepnow: \(sleeps)")
                         c.settleAnimation()
                         check(c.link == nil && c.overlay == nil, "no display link or overlay at rest")
                         // Codex system-level hooks (trusted by policy): the user-level copy goes away, so Codex never runs them twice.
