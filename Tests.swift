@@ -229,8 +229,8 @@ func runSelfTests(_ c: Controller) {
                         check(items.first { $0.title == "AI 智能模式" }?.state == .off && !c.smartMode, "AI smart mode is off by default")
                         check(!adv.contains { $0.contains("Hook") } && !adv.contains("确认恢复合盖运行"), "no Agent Hook entry and no resume entry: hooks are invisible, there is no safety pause")
                         check(items.first?.isEnabled == false, "the battery/thermal line is read-only")
-                        let stops = items.first { $0.title == "定时停止" }?.submenu?.items ?? []
-                        check(stops.map(\.title) == ["关闭", "1 小时", "2 小时", "4 小时", "8 小时"] && stops.first?.state == .on, "timed stop: fixed choices, off by default")
+                        let stops = items.first { $0.title == "定时停止" }?.submenu?.items.filter { !$0.isSeparatorItem } ?? []
+                        check(stops.map(\.title) == ["关闭", "1 小时", "2 小时", "4 小时", "8 小时", "10 秒（测试）"] && stops.first?.state == .on, "timed stop: fixed choices plus 10s test, off by default")
                         check(items.allSatisfy { $0.view == nil } && !items.contains { $0.title.unicodeScalars.contains { $0.properties.isEmojiPresentation } }, "native items only: no custom views, no emoji")
                         check(c.policyTimer == nil && c.link == nil, "idle: no timer and no display link")
                         check(fixedMain > 100 && fixedAdv > 100 && widthsFixed(), "fixed menu widths from launch (normal mode)")
@@ -423,6 +423,58 @@ func runSelfTests(_ c: Controller) {
                         check(c.current == off && c.policyTimer == nil, "after the timed stop nothing is pending")
                         c.worker.sync {}
                         check(sleeps == 1 && c.timedSleepAt == nil, "timed stop ends with exactly one pmset sleepnow: \(sleeps)")
+                        c.settleAnimation()
+                        // AI smart mode active: timed stop arms even without manual intent, pauses AI on expiry, and sleeps right away.
+                        c.toggleSmart()
+                        c.agentEvent(ev(.codex, "timed-ai", .tool, 20))
+                        check(c.smartMode && c.busy, "AI smart mode re-enabled for timed stop test")
+                    }),
+                    (wait, {
+                        check(c.current == on && c.intent == false, "AI keeps Mac awake while manual intent is off")
+                        let one = NSMenuItem(); one.tag = 1
+                        sleeps = 0
+                        c.setAutoStop(one)
+                        check(c.autoStopAt != nil && c.policyTimer != nil, "timed stop arms while AI smart mode is keeping awake")
+                        advance(3601); c.settleAnimation(); c.deadlineFired()
+                        check(c.suppressed && c.intent == false && c.busy, "timed stop pauses AI and releases keep-awake")
+                    }),
+                    (wait, {
+                        check(c.current == off && c.header.title == "AI 已暂停", "AI paused and keep-awake off after timed stop: \(c.header.title)")
+                        c.worker.sync {}
+                        check(sleeps == 1 && c.timedSleepAt == nil, "timed stop while AI active still sleeps right away: \(sleeps)")
+                        // Manual mode + AI active simultaneously: timed stop also overrides AI and sleeps.
+                        c.agentEvent(ev(.codex, "timed-ai", .tool, 21))
+                        c.toggleMode()
+                    }),
+                    (wait, {
+                        check(c.current == on && c.intent == true, "manual on while AI task still active")
+                        let one = NSMenuItem(); one.tag = 1
+                        sleeps = 0
+                        c.setAutoStop(one)
+                        advance(3601); c.settleAnimation(); c.deadlineFired()
+                        check(c.intent == false && c.suppressed && c.busy, "manual + AI timed stop turns off both and restores sleep")
+                    }),
+                    (wait, {
+                        check(c.current == off, "manual + AI timed stop reached off")
+                        c.worker.sync {}
+                        check(sleeps == 1 && c.timedSleepAt == nil, "manual + AI timed stop sleeps right away: \(sleeps)")
+                        // Clean up AI smart mode back to off before continuing.
+                        c.agentEvent(ev(.codex, "timed-ai", .turnDone, 22))
+                        c.toggleSmart()
+                        let offStop = NSMenuItem(); offStop.tag = 0; c.setAutoStop(offStop)
+                        // 10s test mode: one-shot 10s countdown that sleeps directly when lid is closed, and skips sleep when lid is open.
+                        c.lidReader = { true }; sleeps = 0
+                        c.testTimedSleep()
+                        check(c.timedTestActive && c.autoStopHours == 0 && c.autoStopAt != nil && c.policyTimer != nil, "10s test arms without altering saved autoStopHours")
+                        advance(11); c.deadlineFired()
+                        c.worker.sync {}
+                        check(!c.timedTestActive && c.autoStopAt == nil && sleeps == 1 && c.timedSleepAt == nil, "10s test fires and sleeps directly when lid is closed: \(sleeps)")
+                        c.lidReader = { false }; sleeps = 0
+                        c.testTimedSleep()
+                        advance(11); c.deadlineFired()
+                        c.worker.sync {}
+                        check(!c.timedTestActive && c.autoStopAt == nil && sleeps == 0 && c.timedSleepAt == nil, "10s test with lid open skips forced sleep: \(sleeps)")
+                        c.lidReader = { true }
                         c.settleAnimation()
                         check(c.link == nil && c.overlay == nil, "no display link or overlay at rest")
                         // Codex system-level hooks (trusted by policy): the user-level copy goes away, so Codex never runs them twice.
