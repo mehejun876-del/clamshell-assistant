@@ -496,6 +496,20 @@ func runSelfTests(_ c: Controller) {
                         check(c.deferredSleepAt != nil, "deferred again for the expiry check")
                         advance(7201); c.deadlineFired(); c.worker.sync {}
                         check(sleeps == 0 && c.deferredSleepAt == nil, "a deferred sleep expires after 2 hours without sleeping: \(sleeps)")
+                        c.testTimedSleep(); advance(11); c.deadlineFired(); c.worker.sync {}
+                        check(sleeps == 0 && c.deferredSleepAt != nil, "deferred during a remote session")
+                        c.remoteSessionReader = { false }; advance(5); c.policyChanged(); c.worker.sync {}
+                        check(sleeps == 0 && c.deferred?.remoteEndedAt != nil, "remote session ended: a 10-minute countdown starts instead of sleeping at once")
+                        advance(300); c.remoteSessionReader = { true }; c.policyChanged(); c.worker.sync {}
+                        check(sleeps == 0 && c.deferred != nil && c.deferred?.remoteEndedAt == nil, "reconnecting during the countdown resets it")
+                        c.remoteSessionReader = { false }; advance(5); c.policyChanged()
+                        advance(599); c.deadlineFired(); c.worker.sync {}
+                        check(sleeps == 0 && c.deferred != nil, "still counting down at 9:59")
+                        advance(2); c.deadlineFired(); c.worker.sync {}
+                        check(sleeps == 1 && c.deferred == nil, "10 minutes after the remote session ended with the lid closed: sleep now: \(sleeps)"); sleeps = 0
+                        c.debouncedRecheck(); let firstCheck = c.recheckWork; c.debouncedRecheck()
+                        check(firstCheck != nil && c.recheckWork === firstCheck, "assertion / display events are throttled to one check per 2 s")
+                        c.recheckWork?.cancel(); c.recheckWork = nil
                         c.remoteSessionReader = { false }
                         c.lidReader = { true }
                         c.settleAnimation()

@@ -503,7 +503,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lidReader: () -> Bool? = { lidIsClosed() }
     var idleReader: () -> Double? = { userIdleSeconds() }
     var externalDisplayReader: () -> Bool = { externalDisplayActive() }   // 2.1.15: lid closed + external display = still in use
-    var remoteSessionReader: () -> Bool = { uuRemoteSessionActive() }    // 2.1.15: a UU Remote session is in progress
+    var remoteSessionReader: () -> Bool = { activeRemoteSession() != nil }   // 2.1.17: any remote desktop session (UU, Screen Sharing, ToDesk, ...)
     var agentListener: AgentListener?
     var policyTimer: DispatchSourceTimer?
     var suppressed = false          // the user switched AI keep-awake off: no automatic re-enable until this batch ends
@@ -512,7 +512,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var timedSleepAt: Date?         // the timed stop fired on time: sleep once SleepDisabled is back to 0 (expires, see timedSleepFresh)
     var lidClosedNow = false        // lid read on every policy evaluation and on each lid change event (2.1.14)
     var lidWatcher: LidWatcher?     // event-driven lid change notifications, no polling
-    var deferredSleepAt: Date?      // 2.1.16: closed-lid sleep held back by an external display / UU session; sleep once it ends
+    var deferred: DeferredSleep?    // 2.1.17: closed-lid sleep held back by an external display / remote session (see stepDeferredSleep)
+    var deferredSleepAt: Date? {    // 2.1.16 name, kept for the existing call sites and tests
+        get { deferred?.since }
+        set { deferred = newValue.map { DeferredSleep(since: $0) } }
+    }
+    var recheckWork: DispatchWorkItem?   // throttles assertion / display change events to one check per 2 s
     var deferredWatchArmed = false  // assertion / display change observers for the deferred sleep (registered once)
     var timedTestActive = false     // one-shot 10s test countdown is armed (does not overwrite autoStopHours)
     var lastWant: Bool?             // a new target gets a fresh automatic-restore budget
@@ -1165,7 +1170,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 sleepCheckPending = false
                 let v = closedLidSleepVerdict(lidClosed: lidReader(), externalDisplay: externalDisplayReader(), remoteSession: remoteSessionReader())
                 guard v == .sleep else {
-                    if deferrableSleep(v) { deferredSleepAt = clock(); EventLog.write("timed stop: \(v.reason); sleep deferred until it ends") }
+                    if deferrableSleep(v) { deferred = DeferredSleep(since: clock(), remoteSeen: v == .remoteSession); EventLog.write("timed stop: \(v.reason); sleep deferred until it ends") }
                     else { EventLog.write("timed stop: \(v.reason); sleep skipped") }
                     return
                 }
@@ -1178,17 +1183,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             EventLog.write("timed stop: restoring sleep took too long; sleep skipped")
         }
-        if let since = deferredSleepAt {
+        if var ds = deferred {
             let dv = closedLidSleepVerdict(lidClosed: lidReader(), externalDisplay: externalDisplayReader(), remoteSession: remoteSessionReader())
-            switch deferredSleepStep(since: since, now: clock(), verdict: dv) {
+            let step = stepDeferredSleep(&ds, now: clock(), verdict: dv)
+            deferred = ds
+            switch step {
             case .wait: break
+            case .countdown:
+                EventLog.write("deferred sleep: remote session ended with the lid closed; sleeping in 10 minutes unless it reconnects")
             case .expired:
-                deferredSleepAt = nil; EventLog.write("deferred sleep: expired after 2 hours; not sleeping")
+                deferredSleepAt = nil; EventLog.write("deferred sleep: no check for over 2 hours (Mac asleep/off); not sleeping")
             case .cancelLidOpen:
                 deferredSleepAt = nil; EventLog.write("deferred sleep: lid opened; cancelled")
             case .sleep:
                 deferredSleepAt = nil; sleepCheckPending = false; tracker.clearIdle()
-                EventLog.write("deferred sleep: external display / UU session ended with the lid closed; sleeping now")
+                EventLog.write("deferred sleep: lid still closed and nothing in use; sleeping now")
                 worker.async {
                     let r = self.run("/usr/bin/pmset", ["sleepnow"])
                     if r.0 != 0 { DispatchQueue.main.async { EventLog.write("deferred sleep: pmset sleepnow failed (\(r.0)) \(r.1)") } }
@@ -1201,7 +1210,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 合盖即睡（2.1.14）：不再看 HIDIdleTime——UU 远程等工具持续注入输入事件，空闲时间永远接近 0。开盖不强制睡。
         let v = closedLidSleepVerdict(lidClosed: lidReader(), externalDisplay: externalDisplayReader(), remoteSession: remoteSessionReader())
         guard v == .sleep else {
-            if deferrableSleep(v) { deferredSleepAt = clock(); EventLog.write("smart: all agent tasks finished; \(v.reason); sleep deferred until it ends") }
+            if deferrableSleep(v) { deferred = DeferredSleep(since: clock(), remoteSeen: v == .remoteSession); EventLog.write("smart: all agent tasks finished; \(v.reason); sleep deferred until it ends") }
             else { EventLog.write("smart: all agent tasks finished with the lid open; no forced sleep") }
             return
         }
@@ -1220,7 +1229,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let n = clock()
         var marks: [Date] = []
         if let d = autoStopAt { marks.append(d) }
-        if let d = deferredSleepAt { marks.append(min(n.addingTimeInterval(deferredSleepRecheck), d.addingTimeInterval(deferredSleepWindow + 1))) }
+        if let ds = deferred {
+            marks.append(n.addingTimeInterval(deferredSleepRecheck))
+            if let e = ds.remoteEndedAt { marks.append(e.addingTimeInterval(remoteEndSleepDelay)) }
+        }
         if smartMode {
             if let d = tracker.nextDeadline(now: n) { marks.append(d) }
             if !tracker.keepsAwake(now: n), let d = smartDeadline(idleSince: tracker.idleSince, config: smartConfig), d > n { marks.append(d) }
@@ -1243,14 +1255,32 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var token: Int32 = 0
             _ = notify_register_dispatch(name, &token, DispatchQueue.main) { [weak self] _ in
                 guard let self = self, self.deferredSleepAt != nil else { return }
-                self.policyChanged()
+                self.debouncedRecheck()
             }
         }
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                                 object: nil, queue: .main) { [weak self] _ in
             guard let self = self, self.deferredSleepAt != nil else { return }
-            self.policyChanged()
+            self.debouncedRecheck()
         })
+    }
+
+    /// 断言 / 显示器变化很频繁（UU 连着时约每 10 秒一次）：2 秒内最多重新判断一次（2.1.17）。
+    func debouncedRecheck() {
+        guard recheckWork == nil else { return }
+        let w = DispatchWorkItem { [weak self] in self?.recheckWork = nil; self?.policyChanged() }
+        recheckWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: w)
+    }
+
+    /// 「高级选项」里的补睡状态行。
+    func deferredSleepLine() -> String? {
+        guard let ds = deferred else { return nil }
+        if let e = ds.remoteEndedAt {
+            let f = DateFormatter(); f.dateFormat = "HH:mm"
+            return "远程已结束 · 约 \(f.string(from: e.addingTimeInterval(remoteEndSleepDelay))) 睡眠"
+        }
+        return "合盖待睡 · 等远程或外接屏结束"
     }
 
     func deadlineFired() {
@@ -1269,6 +1299,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         smart.state = smartMode ? .on : .off
         m.addItem(smart)
         for line in smartStatusLines() { m.addItem(infoItem(line)) }
+        if let line = deferredSleepLine() { m.addItem(infoItem(line)) }
         m.addItem(.separator())
         let stops = NSMenu(); stops.autoenablesItems = false
         for h in autoStopChoices {
