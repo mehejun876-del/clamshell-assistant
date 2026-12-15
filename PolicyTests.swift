@@ -169,6 +169,7 @@ func runPolicyTests(_ expect: (Bool, String) -> Void) {
     let home = NSTemporaryDirectory() + "clamshell-selftest-home-\(getpid())"
     try? FileManager.default.removeItem(atPath: home)
     let fm = FileManager.default
+    try? fm.createDirectory(atPath: home + "/.claude", withIntermediateDirectories: true)
     try? fm.createDirectory(atPath: home + "/.codex", withIntermediateDirectories: true)
     try? fm.createDirectory(atPath: home + "/.gemini/config", withIntermediateDirectories: true)
     try? fm.createDirectory(atPath: home + "/.grok/hooks", withIntermediateDirectories: true)
@@ -352,12 +353,73 @@ func runPolicyTests(_ expect: (Bool, String) -> Void) {
     EventLog.limit = oldLimit
     try? fm.removeItem(atPath: logPath); try? fm.removeItem(atPath: logPath + ".1")
 
+    // ---- Claude Code hooks (2.1.13) ------------------------------------------------
+    do {
+        expect(AgentKind.claude.label == "Claude", "Claude label")
+        expect(phaseFor(agent: .claude, event: "SessionStart", details: [:]) == .started
+            && phaseFor(agent: .claude, event: "UserPromptSubmit", details: [:]) == .responding
+            && phaseFor(agent: .claude, event: "PreToolUse", details: [:]) == .tool
+            && phaseFor(agent: .claude, event: "PostToolUse", details: [:]) == .responding
+            && phaseFor(agent: .claude, event: "PostToolUseFailure", details: [:]) == .responding
+            && phaseFor(agent: .claude, event: "PermissionRequest", details: [:]) == .waiting
+            && phaseFor(agent: .claude, event: "Stop", details: [:]) == .turnDone
+            && phaseFor(agent: .claude, event: "StopFailure", details: [:]) == .interrupted
+            && phaseFor(agent: .claude, event: "SessionEnd", details: [:]) == .ended, "Claude hook event mapping")
+        let claudeDir = NSTemporaryDirectory() + "clamshell-claude-test-\(getpid())"
+        let claudeFile = claudeDir + "/.claude/settings.json"
+        let claudeHelper = claudeDir + "/clamshell-helper"
+        try? fm.removeItem(atPath: claudeDir)
+        let target = HookTarget(kind: .claude, file: claudeFile)
+        expect(target.status() == .agentMissing, "Claude missing when ~/.claude does not exist")
+        try? fm.createDirectory(atPath: claudeDir + "/.claude", withIntermediateDirectories: true)
+        _ = fm.createFile(atPath: claudeHelper, contents: Data("#!/bin/sh\nexit 0\n".utf8), attributes: [.posixPermissions: 0o755])
+        _ = fm.createFile(atPath: claudeFile, contents: Data("{\"language\":\"简体中文\"}\n".utf8))
+        expect(target.status() == .notInstalled, "Claude detected with existing settings.json")
+        if case .success = target.install(helper: claudeHelper) {
+            let root = (try? JSONSerialization.jsonObject(with: fm.contents(atPath: claudeFile) ?? Data())) as? [String: Any] ?? [:]
+            expect(target.status() == .installed && target.isCurrent(helper: claudeHelper) && (root["language"] as? String) == "简体中文",
+                   "Claude hook installed add-only without touching existing settings")
+            _ = target.uninstall()
+            let after = (try? JSONSerialization.jsonObject(with: fm.contents(atPath: claudeFile) ?? Data())) as? [String: Any] ?? [:]
+            expect(target.status() == .notInstalled && (after["language"] as? String) == "简体中文", "Claude hook uninstall cleanly removes only our entries")
+        } else {
+            expect(false, "Claude hook install failed")
+        }
+        try? fm.removeItem(atPath: claudeDir)
+    }
+
     // ---- Timed stop: sleep now (2.1.9) ---------------------------------------------
     do {
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
         expect(timedSleepFresh(since: t0, now: t0.addingTimeInterval(1)) && timedSleepFresh(since: t0, now: t0.addingTimeInterval(120)), "timed sleep: an on-time deadline sleeps")
         expect(!timedSleepFresh(since: t0, now: t0.addingTimeInterval(121)) && !timedSleepFresh(since: t0, now: t0.addingTimeInterval(3600)), "timed sleep: a deadline missed while asleep/off never sleeps")
         expect(!timedSleepFresh(since: t0, now: t0.addingTimeInterval(-5)), "timed sleep: a future deadline is not due")
+    }
+
+    // ---- Closed lid: short grace, then sleep (2.1.14) --------------------------------
+    do {
+        let base = AgentConfig()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let closed = smartGraceConfig(base, lidClosed: true), open = smartGraceConfig(base, lidClosed: false)
+        expect(open.grace == base.grace && closed.grace == closedLidGrace, "grace: 3 minutes with the lid open, 10 s with the lid closed")
+        expect(decidePower(intent: nil, smart: true, agentsAwake: false, idleSince: t0, suppressed: false, now: t0.addingTimeInterval(11), config: closed) == Decision(want: false, hold: .smartIdle), "lid closed: AI releases 10 s after the last task")
+        expect(decidePower(intent: nil, smart: true, agentsAwake: false, idleSince: t0, suppressed: false, now: t0.addingTimeInterval(11), config: open).want == true, "lid open: the 3-minute buffer still applies")
+    }
+
+    // ---- Closed-lid sleep verdict (2.1.15) -------------------------------------------
+    expect(closedLidSleepVerdict(lidClosed: true, externalDisplay: false, remoteSession: false) == .sleep, "verdict: lid closed, nothing in use: sleep")
+    expect(closedLidSleepVerdict(lidClosed: false, externalDisplay: false, remoteSession: false) == .lidOpen && closedLidSleepVerdict(lidClosed: nil, externalDisplay: false, remoteSession: false) == .lidOpen, "verdict: lid open or unknown: no sleep")
+    expect(closedLidSleepVerdict(lidClosed: true, externalDisplay: true, remoteSession: false) == .externalDisplay, "verdict: lid closed with an external display: no sleep")
+    expect(closedLidSleepVerdict(lidClosed: true, externalDisplay: false, remoteSession: true) == .remoteSession, "verdict: lid closed during a UU Remote session: no sleep")
+
+    // ---- Deferred closed-lid sleep (2.1.16) ------------------------------------------
+    do {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        expect(deferrableSleep(.externalDisplay) && deferrableSleep(.remoteSession) && !deferrableSleep(.lidOpen) && !deferrableSleep(.sleep), "deferred sleep: only an external display / UU session defers it")
+        expect(deferredSleepStep(since: t0, now: t0.addingTimeInterval(60), verdict: .remoteSession) == .wait && deferredSleepStep(since: t0, now: t0.addingTimeInterval(60), verdict: .externalDisplay) == .wait, "deferred sleep: waits while still in use")
+        expect(deferredSleepStep(since: t0, now: t0.addingTimeInterval(60), verdict: .sleep) == .sleep, "deferred sleep: sleeps once the condition ends")
+        expect(deferredSleepStep(since: t0, now: t0.addingTimeInterval(60), verdict: .lidOpen) == .cancelLidOpen, "deferred sleep: opening the lid cancels it")
+        expect(deferredSleepStep(since: t0, now: t0.addingTimeInterval(7201), verdict: .sleep) == .expired && deferredSleepStep(since: t0, now: t0.addingTimeInterval(-1), verdict: .sleep) == .expired, "deferred sleep: expires after 2 hours")
     }
 }
 #endif

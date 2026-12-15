@@ -1,3 +1,4 @@
+import notify
 import AppKit
 import ServiceManagement
 import UserNotifications
@@ -501,12 +502,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var thermalReader: () -> ThermalLevel = { ThermalLevel(ProcessInfo.processInfo.thermalState) }   // display only
     var lidReader: () -> Bool? = { lidIsClosed() }
     var idleReader: () -> Double? = { userIdleSeconds() }
+    var externalDisplayReader: () -> Bool = { externalDisplayActive() }   // 2.1.15: lid closed + external display = still in use
+    var remoteSessionReader: () -> Bool = { uuRemoteSessionActive() }    // 2.1.15: a UU Remote session is in progress
     var agentListener: AgentListener?
     var policyTimer: DispatchSourceTimer?
     var suppressed = false          // the user switched AI keep-awake off: no automatic re-enable until this batch ends
     var wasAutoAwake = false        // AI smart mode was the reason keep-awake was on at the last evaluation
     var sleepCheckPending = false   // AI just released keep-awake: sleep now if the lid is closed and nobody is there
     var timedSleepAt: Date?         // the timed stop fired on time: sleep once SleepDisabled is back to 0 (expires, see timedSleepFresh)
+    var lidClosedNow = false        // lid read on every policy evaluation and on each lid change event (2.1.14)
+    var lidWatcher: LidWatcher?     // event-driven lid change notifications, no polling
+    var deferredSleepAt: Date?      // 2.1.16: closed-lid sleep held back by an external display / UU session; sleep once it ends
+    var deferredWatchArmed = false  // assertion / display change observers for the deferred sleep (registered once)
+    var timedTestActive = false     // one-shot 10s test countdown is armed (does not overwrite autoStopHours)
     var lastWant: Bool?             // a new target gets a fresh automatic-restore budget
     var guardProcess: Process?, guardInput: Pipe?
     #if SELFTEST
@@ -536,11 +544,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         get { defaults.object(forKey: "AutoStopAt") as? Date }
         set { if let v = newValue { defaults.set(v, forKey: "AutoStopAt") } else { defaults.removeObject(forKey: "AutoStopAt") } }
     }
+    /// 合盖时把 AI 任务结束后的缓冲期缩短到 closedLidGrace：盖子合着说明没人在用，任务一结束就睡。
+    var smartConfig: AgentConfig { smartGraceConfig(tracker.config, lidClosed: lidClosedNow) }
     /// The single power decision (see decidePower in Policy.swift): manual on > AI smart mode > saved choice.
     var decision: Decision {
         let n = clock()
         return decidePower(intent: intent, smart: smartMode, agentsAwake: tracker.keepsAwake(now: n),
-                           idleSince: tracker.idleSince, suppressed: suppressed, now: n, config: tracker.config)
+                           idleSince: tracker.idleSince, suppressed: suppressed, now: n, config: smartConfig)
     }
 
     func item(_ title: String, _ action: Selector?, _ key: String = "") -> NSMenuItem {
@@ -1109,22 +1119,32 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Re-evaluates after any input. Cheap: no I/O unless the decision differs from the state.
     func policyChanged() {
+        // 合盖、没有外接显示器、没有远程会话时，才把缓冲期缩短到 10 秒（2.1.15）
+        lidClosedNow = closedLidSleepVerdict(lidClosed: lidReader(), externalDisplay: externalDisplayReader(), remoteSession: remoteSessionReader()) == .sleep
+        #if !SELFTEST
+        if lidWatcher == nil { lidWatcher = LidWatcher { [weak self] in self?.policyChanged() } }
+        if !deferredWatchArmed { armDeferredWatch() }
+        #endif
         let n = clock()
+        tracker.prune(now: n)
         if let at = autoStopAt, n >= at {
             autoStopAt = nil
-            if intent == true {
-                intent = false; autoFixes = []; note = nil
-                // 只在按时到点时立即休眠；睡眠/关机期间错过的截止时间（醒来或启动时才处理）只关闭、不休眠。
-                if timedSleepFresh(since: at, now: n) { timedSleepAt = n; EventLog.write("timed stop") }
-                else { timedSleepAt = nil; EventLog.write("timed stop (deadline passed while asleep/off; no sleep)") }
+            timedTestActive = false
+            intent = false
+            if smartMode {
+                if tracker.keepsAwake(now: n) { suppressed = true } else { tracker.clearIdle() }
+                wasAutoAwake = false; sleepCheckPending = false
             }
+            autoFixes = []; note = nil
+            // 只在按时到点时立即休眠；睡眠/关机期间错过的截止时间（醒来或启动时才处理）只关闭、不休眠。
+            if timedSleepFresh(since: at, now: n) { timedSleepAt = n; EventLog.write("timed stop") }
+            else { timedSleepAt = nil; EventLog.write("timed stop (deadline passed while asleep/off; no sleep)") }
         }
-        tracker.prune(now: n)
         // A batch the user switched off is over once no task is left; its buffer is skipped too.
         if suppressed && !tracker.keepsAwake(now: n) { suppressed = false; tracker.clearIdle() }
         let d = decision
         if d.want != lastWant { lastWant = d.want; autoFixes = []; note = nil }
-        if d.want == true { sleepCheckPending = false; timedSleepAt = nil }
+        if d.want == true { sleepCheckPending = false; timedSleepAt = nil; deferredSleepAt = nil }
         else if wasAutoAwake && d.hold == .smartIdle { sleepCheckPending = true }
         wasAutoAwake = d.want == true && d.auto
         reconcileIfNeeded()
@@ -1138,12 +1158,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// nobody at the Mac, put it to sleep now. Both are read once, here; nothing is polled.
     func sleepIfDone() {
         guard !busy, lastError == nil, let s = current, s.matches(false) else { return }
-        // 立即休眠：定时停止到点、睡眠设置已确认恢复后执行，不看盖子和空闲时间（用户主动设的倒计时）。
+        // 立即休眠：定时停止到点、睡眠设置已确认恢复后，仅在物理合盖状态下执行；开盖使用时只关闭合盖保活，不突然熄屏休眠。
         if let armed = timedSleepAt {
             timedSleepAt = nil
             if timedSleepFresh(since: armed, now: clock()) {
                 sleepCheckPending = false
-                EventLog.write("timed stop: countdown finished; sleeping now")
+                let v = closedLidSleepVerdict(lidClosed: lidReader(), externalDisplay: externalDisplayReader(), remoteSession: remoteSessionReader())
+                guard v == .sleep else {
+                    if deferrableSleep(v) { deferredSleepAt = clock(); EventLog.write("timed stop: \(v.reason); sleep deferred until it ends") }
+                    else { EventLog.write("timed stop: \(v.reason); sleep skipped") }
+                    return
+                }
+                EventLog.write("timed stop: countdown finished with the lid closed; sleeping now")
                 worker.async {
                     let r = self.run("/usr/bin/pmset", ["sleepnow"])
                     if r.0 != 0 { DispatchQueue.main.async { EventLog.write("timed stop: pmset sleepnow failed (\(r.0)) \(r.1)") } }
@@ -1152,11 +1178,40 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             EventLog.write("timed stop: restoring sleep took too long; sleep skipped")
         }
+        if let since = deferredSleepAt {
+            let dv = closedLidSleepVerdict(lidClosed: lidReader(), externalDisplay: externalDisplayReader(), remoteSession: remoteSessionReader())
+            switch deferredSleepStep(since: since, now: clock(), verdict: dv) {
+            case .wait: break
+            case .expired:
+                deferredSleepAt = nil; EventLog.write("deferred sleep: expired after 2 hours; not sleeping")
+            case .cancelLidOpen:
+                deferredSleepAt = nil; EventLog.write("deferred sleep: lid opened; cancelled")
+            case .sleep:
+                deferredSleepAt = nil; sleepCheckPending = false; tracker.clearIdle()
+                EventLog.write("deferred sleep: external display / UU session ended with the lid closed; sleeping now")
+                worker.async {
+                    let r = self.run("/usr/bin/pmset", ["sleepnow"])
+                    if r.0 != 0 { DispatchQueue.main.async { EventLog.write("deferred sleep: pmset sleepnow failed (\(r.0)) \(r.1)") } }
+                }
+                return
+            }
+        }
         guard sleepCheckPending else { return }
         sleepCheckPending = false
-        guard lidReader() == true, (idleReader() ?? 0) >= 60 else { return }
+        // 合盖即睡（2.1.14）：不再看 HIDIdleTime——UU 远程等工具持续注入输入事件，空闲时间永远接近 0。开盖不强制睡。
+        let v = closedLidSleepVerdict(lidClosed: lidReader(), externalDisplay: externalDisplayReader(), remoteSession: remoteSessionReader())
+        guard v == .sleep else {
+            if deferrableSleep(v) { deferredSleepAt = clock(); EventLog.write("smart: all agent tasks finished; \(v.reason); sleep deferred until it ends") }
+            else { EventLog.write("smart: all agent tasks finished with the lid open; no forced sleep") }
+            return
+        }
+        // 这一轮的缓冲期到此结束：之后开盖不会再重新打开保持唤醒（2.1.15）
+        tracker.clearIdle()
         EventLog.write("smart: all agent tasks finished with the lid closed; sleeping now")
-        worker.async { _ = self.run("/usr/bin/pmset", ["sleepnow"]) }
+        worker.async {
+            let r = self.run("/usr/bin/pmset", ["sleepnow"])
+            if r.0 != 0 { DispatchQueue.main.async { EventLog.write("smart: pmset sleepnow failed (\(r.0)) \(r.1)") } }
+        }
     }
 
     /// Arms at most one one-shot timer for the earliest pending deadline, with tolerance so the
@@ -1164,20 +1219,38 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func scheduleDeadline() {
         let n = clock()
         var marks: [Date] = []
-        if intent == true, let d = autoStopAt { marks.append(d) }
+        if let d = autoStopAt { marks.append(d) }
+        if let d = deferredSleepAt { marks.append(min(n.addingTimeInterval(deferredSleepRecheck), d.addingTimeInterval(deferredSleepWindow + 1))) }
         if smartMode {
             if let d = tracker.nextDeadline(now: n) { marks.append(d) }
-            if !tracker.keepsAwake(now: n), let d = smartDeadline(idleSince: tracker.idleSince, config: tracker.config), d > n { marks.append(d) }
+            if !tracker.keepsAwake(now: n), let d = smartDeadline(idleSince: tracker.idleSince, config: smartConfig), d > n { marks.append(d) }
         }
         policyTimer?.cancel(); policyTimer = nil
         guard let next = marks.min() else { return }
         let delay = max(0, next.timeIntervalSince(n))
-        let leeway = min(30, max(1, delay * 0.05))
+        let leeway = delay <= 60 ? min(1, max(0.1, delay * 0.05)) : min(30, max(1, delay * 0.05))
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + delay + 0.05, repeating: .never, leeway: .milliseconds(Int(leeway * 1000)))
         t.setEventHandler { [weak self] in self?.deadlineFired() }
         policyTimer = t
         t.resume()
+    }
+
+    /// 2.1.16：补睡靠事件唤醒——电源断言变化（UU 会话结束）、显示器变化（外接屏拔掉）；挂起期间另有 30 秒一次的兜底复查。
+    func armDeferredWatch() {
+        deferredWatchArmed = true
+        for name in ["com.apple.system.powermanagement.assertions.anychange", "com.apple.system.powermanagement.assertions"] {
+            var token: Int32 = 0
+            _ = notify_register_dispatch(name, &token, DispatchQueue.main) { [weak self] _ in
+                guard let self = self, self.deferredSleepAt != nil else { return }
+                self.policyChanged()
+            }
+        }
+        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                                object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.deferredSleepAt != nil else { return }
+            self.policyChanged()
+        })
     }
 
     func deadlineFired() {
@@ -1200,11 +1273,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let stops = NSMenu(); stops.autoenablesItems = false
         for h in autoStopChoices {
             let i = item(h == 0 ? "关闭" : "\(h) 小时", #selector(setAutoStop(_:)))
-            i.tag = h; i.state = autoStopHours == h ? .on : .off
+            i.tag = h; i.state = (!timedTestActive && autoStopHours == h) ? .on : .off
             stops.addItem(i)
         }
+        stops.addItem(.separator())
+        let testItem = item("10 秒（测试）", #selector(testTimedSleep))
+        testItem.state = timedTestActive ? .on : .off
+        stops.addItem(testItem)
         let stopItem = NSMenuItem(title: "定时停止", action: nil, keyEquivalent: "")
         stopItem.submenu = stops
+        if let d = autoStopAt, d > clock() { stopItem.toolTip = "约 " + hhmm(d) + " 睡眠" }
         m.addItem(stopItem)
         let login = item("开机启动", #selector(toggleLoginItem))
         #if SELFTEST
@@ -1224,7 +1302,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let n = clock()
         var lines = agentTaskLines(tracker.countsByKind(now: n))
         if lines.isEmpty {
-            if !suppressed, intent != true, let d = smartDeadline(idleSince: tracker.idleSince, config: tracker.config), d > n {
+            if !suppressed, intent != true, let d = smartDeadline(idleSince: tracker.idleSince, config: smartConfig), d > n {
                 lines.append("约 " + hhmm(d) + " 睡眠")
             } else {
                 lines.append("无任务")
@@ -1239,7 +1317,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func autoSummary() -> String {
         let n = clock(), c = tracker.counts(now: n)
         if c.active + c.unknown > 0 { return "\(c.active + c.unknown) 个任务" }
-        if let d = smartDeadline(idleSince: tracker.idleSince, config: tracker.config), d > n { return "约 " + hhmm(d) + " 睡眠" }
+        if let d = smartDeadline(idleSince: tracker.idleSince, config: smartConfig), d > n { return "约 " + hhmm(d) + " 睡眠" }
         return ""
     }
 
@@ -1283,8 +1361,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func setAutoStop(_ sender: NSMenuItem) {
+        timedTestActive = false
         autoStopHours = sender.tag
-        autoStopAt = (sender.tag > 0 && intent == true) ? clock().addingTimeInterval(Double(sender.tag) * 3600) : nil
+        autoStopAt = sender.tag > 0 ? clock().addingTimeInterval(Double(sender.tag) * 3600) : nil
+        if sender.tag == 0 { timedSleepAt = nil }
+        policyChanged()
+    }
+
+    @objc func testTimedSleep() {
+        timedTestActive = true
+        autoStopAt = clock().addingTimeInterval(10)
         policyChanged()
     }
 
@@ -1336,8 +1422,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !busy, let snapshot = presentation, lastError == nil else { return }
         if snapshot.toggleEnables {
             suppressed = false
+            timedTestActive = false
             autoStopAt = autoStopHours > 0 ? clock().addingTimeInterval(Double(autoStopHours) * 3600) : nil
         } else {
+            timedTestActive = false
             autoStopAt = nil
             // Switched off while AI smart mode keeps the Mac awake: no automatic re-enable until this
             // batch of tasks is over; if only the buffer was left, it ends now.
@@ -1347,7 +1435,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         let previous = intent
-        intent = snapshot.toggleEnables; autoFixes = []; note = nil; timedSleepAt = nil
+        intent = snapshot.toggleEnables; autoFixes = []; note = nil; timedSleepAt = nil; deferredSleepAt = nil
         lastWant = snapshot.toggleEnables
         setMode(snapshot.toggleEnables, previous: previous)
         scheduleDeadline()

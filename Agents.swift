@@ -1,3 +1,5 @@
+import IOKit.pwr_mgt
+import CoreGraphics
 import Foundation
 import Darwin
 import IOKit
@@ -186,7 +188,8 @@ struct HookTarget {
     let marker = "clamshell-helper"
 
     static func all(home: String = NSHomeDirectory()) -> [HookTarget] {
-        [HookTarget(kind: .codex, file: home + "/.codex/hooks.json"),
+        [HookTarget(kind: .claude, file: home + "/.claude/settings.json"),
+         HookTarget(kind: .codex, file: home + "/.codex/hooks.json"),
          HookTarget(kind: .gemini, file: home + "/.gemini/settings.json"),
          HookTarget(kind: .antigravity, file: home + "/.gemini/config/hooks.json"),
          HookTarget(kind: .grok, file: home + "/.grok/hooks/clamshell-assistant.json"),
@@ -199,7 +202,7 @@ struct HookTarget {
     var presenceDirs: [String] {
         func up(_ n: Int) -> String { var s = file; for _ in 0..<n { s = (s as NSString).deletingLastPathComponent }; return s }
         switch kind {
-        case .codex, .gemini: return [up(1)]
+        case .claude, .codex, .gemini: return [up(1)]
         case .antigravity: return [up(2) + "/antigravity", up(1)]
         case .grok, .kiro, .quick, .other: return [up(2)]
         }
@@ -208,6 +211,7 @@ struct HookTarget {
 
     var events: [String] {
         switch kind {
+        case .claude: return ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "Stop", "SessionEnd"]
         case .codex: return ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "Interrupt", "SessionEnd"]
         case .gemini: return ["SessionStart", "BeforeAgent", "BeforeTool", "AfterTool", "Notification", "AfterAgent", "SessionEnd"]
         case .antigravity: return ["SessionStart", "PreInvocation", "PostToolUse", "Stop"]
@@ -229,7 +233,7 @@ struct HookTarget {
         case .codex: return ["type": "command", "command": cmd, "timeout": (event == "SessionEnd" || event == "Interrupt") ? 2 : 5]
         case .gemini: return ["type": "command", "name": "clamshell-assistant", "command": cmd, "timeout": 3000]   // milliseconds
         case .antigravity: return ["type": "command", "command": cmd, "timeout": 5]
-        case .grok, .kiro, .quick, .other: return ["type": "command", "command": cmd, "timeout": 5]
+        case .claude, .grok, .kiro, .quick, .other: return ["type": "command", "command": cmd, "timeout": 5]
         }
     }
 
@@ -662,4 +666,58 @@ final class CodexStateMonitor {
         }
         onSnapshot(local, nil)
     }
+}
+
+// MARK: - Lid change events (2.1.14)
+
+/// kIOPMMessageClamshellStateChange = iokit_family_msg(sub_iokit_powermanagement, 0x100)
+let clamshellStateChangeMessage: UInt32 = 0xE0034100
+
+/// IOPMrootDomain 的合盖状态变化通知：事件驱动，不轮询。回调在主队列上执行。
+final class LidWatcher {
+    private var port: IONotificationPortRef?
+    private var notification: io_object_t = 0
+    private let onChange: () -> Void
+    init?(onChange: @escaping () -> Void) {
+        self.onChange = onChange
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        guard let p = IONotificationPortCreate(kIOMainPortDefault) else { return nil }
+        IONotificationPortSetDispatchQueue(p, DispatchQueue.main)
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        let r = IOServiceAddInterestNotification(p, root, kIOGeneralInterest, { refcon, _, type, _ in
+            guard type == clamshellStateChangeMessage, let refcon = refcon else { return }
+            Unmanaged<LidWatcher>.fromOpaque(refcon).takeUnretainedValue().onChange()
+        }, ctx, &notification)
+        guard r == KERN_SUCCESS else { IONotificationPortDestroy(p); return nil }
+        port = p
+    }
+    deinit {
+        if notification != 0 { IOObjectRelease(notification) }
+        if let p = port { IONotificationPortDestroy(p) }
+    }
+}
+
+// MARK: - In-use checks for closed-lid sleep (2.1.15)
+
+/// 是否有非内建显示器在工作（外接屏、Sidecar、隔空播放等）。用到时读一次，不轮询。
+func externalDisplayActive() -> Bool {
+    var n: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &n) == .success, n > 0 else { return false }
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
+    guard CGGetActiveDisplayList(n, &ids, &n) == .success else { return false }
+    return ids.prefix(Int(n)).contains { CGDisplayIsBuiltin($0) == 0 }
+}
+
+/// UU 远程会话是否进行中：有人连入时 UURemoteServer 持有 "UURemote Disable Display Sleep" 断言。
+/// 这是根据电源日志推断的特征，不是 UU 的公开接口。
+func uuRemoteSessionActive() -> Bool {
+    var ref: Unmanaged<CFDictionary>?
+    guard IOPMCopyAssertionsByProcess(&ref) == kIOReturnSuccess, let cf = ref?.takeRetainedValue() else { return false }
+    let dict = cf as NSDictionary
+    for case let list as [NSDictionary] in dict.allValues {
+        if list.contains(where: { ($0["AssertName"] as? String)?.contains("UURemote Disable Display Sleep") == true }) { return true }
+    }
+    return false
 }

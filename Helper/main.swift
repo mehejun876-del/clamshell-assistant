@@ -30,7 +30,7 @@ func reply(agent: AgentKind, event: String) -> String {
     case .codex: return ["Stop", "SubagentStop", "Interrupt"].contains(event) ? "{}" : ""   // plain text would become model context
     case .gemini: return "{}"                                                              // stdout must be JSON
     case .antigravity: return event == "Stop" ? "{\"decision\":\"stop\"}" : "{}"            // Stop requires a decision; anything but "continue" allows stopping
-    case .grok, .kiro, .quick, .other: return ""   // Kiro: SessionStart/UserPromptSubmit stdout becomes model context, so stay silent;                                                          // passive events ignore stdout; empty PreToolUse + exit 0 = allow
+    case .claude, .grok, .kiro, .quick, .other: return ""   // Claude/Kiro: SessionStart/UserPromptSubmit stdout becomes model context, so stay silent; passive events ignore stdout; empty PreToolUse + exit 0 = allow
     }
 }
 

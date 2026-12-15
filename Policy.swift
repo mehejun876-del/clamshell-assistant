@@ -58,9 +58,10 @@ func powerStatusLine(battery: BatteryReading?, thermal: ThermalLevel) -> String 
 // MARK: - AI agent sessions
 
 enum AgentKind: String, CaseIterable {
-    case codex, gemini, antigravity, grok, kiro, quick, other
+    case claude, codex, gemini, antigravity, grok, kiro, quick, other
     var label: String {
         switch self {
+        case .claude: return "Claude"
         case .codex: return "Codex"      // the Codex app, the ChatGPT app's Codex and the CLI share ~/.codex
         case .gemini: return "Gemini"
         case .antigravity: return "Antigravity"
@@ -341,13 +342,13 @@ func phaseFor(agent: AgentKind, event: String, details: [String: Any]) -> AgentP
     switch (agent, event) {
     case (_, "SessionStart"): return .started
     case (_, "SessionEnd"): return .ended
-    // Codex CLI / Codex app (same ~/.codex/hooks.json) and Grok Build
-    case (.codex, "UserPromptSubmit"), (.grok, "UserPromptSubmit"): return .responding
-    case (.codex, "PreToolUse"), (.grok, "PreToolUse"): return .tool
-    case (.codex, "PostToolUse"), (.grok, "PostToolUse"), (.grok, "PostToolUseFailure"), (.grok, "PermissionDenied"): return .responding
-    case (.codex, "PermissionRequest"): return .waiting
-    case (.codex, "Stop"), (.grok, "Stop"): return .turnDone
-    case (.codex, "Interrupt"), (.grok, "StopFailure"): return .interrupted
+    // Claude Code / Claude Desktop, Codex CLI / Codex app, and Grok Build
+    case (.claude, "UserPromptSubmit"), (.codex, "UserPromptSubmit"), (.grok, "UserPromptSubmit"): return .responding
+    case (.claude, "PreToolUse"), (.codex, "PreToolUse"), (.grok, "PreToolUse"): return .tool
+    case (.claude, "PostToolUse"), (.claude, "PostToolUseFailure"), (.codex, "PostToolUse"), (.grok, "PostToolUse"), (.grok, "PostToolUseFailure"), (.grok, "PermissionDenied"): return .responding
+    case (.claude, "PermissionRequest"), (.codex, "PermissionRequest"): return .waiting
+    case (.claude, "Stop"), (.codex, "Stop"), (.grok, "Stop"): return .turnDone
+    case (.claude, "StopFailure"), (.codex, "Interrupt"), (.grok, "StopFailure"): return .interrupted
     // Kiro (CLI 3 and IDE share the standalone ~/.kiro/hooks/*.json files)
     case (.kiro, "UserPromptSubmit"), (.kiro, "PostToolUse"): return .responding
     case (.kiro, "Stop"): return .turnDone
@@ -383,4 +384,54 @@ let timedSleepWindow: TimeInterval = 120
 func timedSleepFresh(since: Date, now: Date) -> Bool {
     let d = now.timeIntervalSince(since)
     return d >= 0 && d <= timedSleepWindow
+}
+
+// MARK: - Closed-lid grace (2.1.14)
+
+/// 合盖时 AI 任务结束后的缓冲期：只留 10 秒接住事件延迟（一轮结束后紧接着下一轮），然后立即睡。
+let closedLidGrace: TimeInterval = 10
+func smartGraceConfig(_ config: AgentConfig, lidClosed: Bool) -> AgentConfig {
+    guard lidClosed else { return config }
+    var c = config
+    c.grace = min(c.grace, closedLidGrace)
+    return c
+}
+
+// MARK: - Closed-lid sleep verdict (2.1.15)
+
+/// 合盖立即睡眠的判定：开盖不睡；合盖但外接显示器在工作（还在用）或 UU 远程会话进行中，也不睡。
+enum ClosedLidSleep: Equatable {
+    case sleep, lidOpen, externalDisplay, remoteSession
+    var reason: String {
+        switch self {
+        case .sleep: return "lid closed"
+        case .lidOpen: return "lid is open"
+        case .externalDisplay: return "lid closed but an external display is active"
+        case .remoteSession: return "lid closed but a UU Remote session is active"
+        }
+    }
+}
+func closedLidSleepVerdict(lidClosed: Bool?, externalDisplay: Bool, remoteSession: Bool) -> ClosedLidSleep {
+    guard lidClosed == true else { return .lidOpen }
+    if externalDisplay { return .externalDisplay }
+    if remoteSession { return .remoteSession }
+    return .sleep
+}
+
+// MARK: - Deferred closed-lid sleep (2.1.16)
+
+/// 合盖立即睡眠被外接显示器 / UU 远程会话挡下时先挂起：条件消失且盖子仍合着就补睡，开盖取消，最多挂起 2 小时。
+let deferredSleepWindow: TimeInterval = 7200
+/// 挂起期间的兜底复查间隔（主要靠电源断言 / 显示器变化事件）。
+let deferredSleepRecheck: TimeInterval = 30
+func deferrableSleep(_ v: ClosedLidSleep) -> Bool { v == .externalDisplay || v == .remoteSession }
+enum DeferredSleepStep: Equatable { case wait, sleep, cancelLidOpen, expired }
+func deferredSleepStep(since: Date, now: Date, verdict: ClosedLidSleep) -> DeferredSleepStep {
+    let d = now.timeIntervalSince(since)
+    if d < 0 || d > deferredSleepWindow { return .expired }
+    switch verdict {
+    case .sleep: return .sleep
+    case .lidOpen: return .cancelLidOpen
+    case .externalDisplay, .remoteSession: return .wait
+    }
 }
