@@ -17,10 +17,12 @@ DEST="$(cat "$BACKUP/installed-path" 2>/dev/null || print "/Applications/$APP_NA
 PREV="$(cat "$BACKUP/previous-app-path" 2>/dev/null || true)"
 say "使用备份：$BACKUP"
 
+# 旧版是否在运行：只认命令行以 App 可执行文件开头的进程，其他命令里出现这段路径不会被误判（2.1.16）
+old_running() { pgrep -f "^[^ ]*/$APP_NAME/Contents/MacOS/ClamshellAssistant( |\$)" >/dev/null 2>&1; }
 say "1/3 退出 V2 并确认睡眠设置"
-if pgrep -f "/$APP_NAME/Contents/MacOS/ClamshellAssistant" >/dev/null 2>&1; then
+if old_running; then
   osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
-  for _ in {1..40}; do pgrep -f "/$APP_NAME/Contents/MacOS/ClamshellAssistant" >/dev/null 2>&1 || break; sleep 0.25; done
+  for _ in {1..40}; do old_running || break; sleep 0.25; done
 fi
 pkill -f "$DEST/Contents/MacOS/clamshell-helper guard" 2>/dev/null || true
 LEASE="$HOME/Library/Application Support/ClamshellAssistant/keepawake-lease.json"
@@ -60,7 +62,7 @@ def strip(root):
         if not hooks: del root["hooks"]
     if "clamshell-assistant" in root and "clamshell-helper" in json.dumps(root["clamshell-assistant"]): del root["clamshell-assistant"]
     return root
-for rel in [".codex/hooks.json", ".gemini/settings.json", ".gemini/config/hooks.json"]:
+for rel in [".claude/settings.json", ".codex/hooks.json", ".gemini/settings.json", ".gemini/config/hooks.json"]:
     p = os.path.join(home, rel)
     if not os.path.isfile(p): continue
     try: data = json.load(open(p))
@@ -77,7 +79,7 @@ for own in [".grok/hooks/clamshell-assistant.json", ".kiro/hooks/clamshell-assis
     if os.path.isfile(g): os.remove(g); print("    已移除：" + g)
 PY
 else
-  say "    未找到 python3：请手动从 ~/.codex/hooks.json、~/.gemini/settings.json、~/.gemini/config/hooks.json 中删除含 clamshell-helper 的条目（已备份在 $BACKUP/agent-config）。"
+  say "    未找到 python3：请手动从 ~/.claude/settings.json、~/.codex/hooks.json、~/.gemini/settings.json、~/.gemini/config/hooks.json 中删除含 clamshell-helper 的条目（已备份在 $BACKUP/agent-config）。"
 fi
 
 if [[ -f /etc/codex/hooks.json ]] && grep -q clamshell-helper /etc/codex/hooks.json 2>/dev/null; then

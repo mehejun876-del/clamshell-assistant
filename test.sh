@@ -31,6 +31,10 @@ out=$(print -r -- '{"session_id":"smoke","hook_event_name":"Stop"}' | build/clam
 [[ "$out" == "{}" ]] || { echo "FAIL: Codex Stop 应输出 {}，实际：$out"; exit 1; }
 out=$(print -r -- '{"session_id":"smoke"}' | build/clamshell-helper-test hook codex UserPromptSubmit)
 [[ -z "$out" ]] || { echo "FAIL: Codex UserPromptSubmit 不能输出文字（会进入模型上下文）"; exit 1; }
+out=$(print -r -- '{"session_id":"smoke"}' | build/clamshell-helper-test hook claude UserPromptSubmit)
+[[ -z "$out" ]] || { echo "FAIL: Claude UserPromptSubmit 不能输出文字（会进入模型上下文）"; exit 1; }
+out=$(print -r -- '{"session_id":"smoke"}' | build/clamshell-helper-test hook claude Stop)
+[[ -z "$out" ]] || { echo "FAIL: Claude Stop 应静默退出 0，实际：$out"; exit 1; }
 out=$(print -r -- '{"conversationId":"smoke","fullyIdle":true}' | build/clamshell-helper-test hook antigravity Stop)
 [[ "$out" == '{"decision":"stop"}' ]] || { echo "FAIL: Antigravity Stop 输出：$out"; exit 1; }
 out=$(print -r -- 'not json' | build/clamshell-helper-test hook gemini BeforeAgent)

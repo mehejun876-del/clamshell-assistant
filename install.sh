@@ -20,6 +20,8 @@ say() { print -r -- "[合盖助手安装] $*"; }
 die() { print -r -- "[合盖助手安装] 已停止：$*"; exit 1; }
 sleep_disabled() { pmset -g live 2>/dev/null | awk '$1=="SleepDisabled"{print $2}'; }
 
+# 旧版是否在运行：只认命令行以 App 可执行文件开头的进程，其他命令里出现这段路径不会被误判（2.1.15）
+old_running() { pgrep -f "^[^ ]*/$APP_NAME/Contents/MacOS/ClamshellAssistant( |\$)" >/dev/null 2>&1; }
 say "1/9 检查 Xcode 命令行工具"
 if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find swiftc >/dev/null 2>&1; then
   die "未安装命令行工具。请先运行：xcode-select --install ，装好后重新执行本脚本。"
@@ -47,7 +49,7 @@ pmset -g > "$BACKUP/pmset-g.txt" 2>&1 || true
 pmset -g live > "$BACKUP/pmset-g-live.txt" 2>&1 || true
 pmset -g assertions > "$BACKUP/pmset-g-assertions.txt" 2>&1 || true
 defaults export "$BUNDLE_ID" "$BACKUP/preferences.plist" >/dev/null 2>&1 || print "（无偏好设置）" > "$BACKUP/preferences.none"
-for f in .codex/hooks.json .codex/config.toml .gemini/settings.json .gemini/config/hooks.json .grok/hooks .reminal/settings.json; do
+for f in .claude/settings.json .codex/hooks.json .codex/config.toml .gemini/settings.json .gemini/config/hooks.json .grok/hooks .reminal/settings.json; do
   if [[ -e "$HOME/$f" ]]; then mkdir -p "$BACKUP/agent-config/$(dirname "$f")"; cp -Rp "$HOME/$f" "$BACKUP/agent-config/$f"; fi
 done
 [[ -e "/private/etc/sudoers.d/reminal-clamshell-$(id -u)" ]] && print "存在（未读取、未修改）" > "$BACKUP/sudoers-rule.txt" || print "不存在" > "$BACKUP/sudoers-rule.txt"
@@ -67,10 +69,10 @@ fi
 print -r -- "SleepDisabled before install: $(sleep_disabled || true)" > "$BACKUP/manifest.txt"
 
 say "7/9 正常退出旧版并确认睡眠设置"
-if pgrep -f "/$APP_NAME/Contents/MacOS/ClamshellAssistant" >/dev/null 2>&1; then
+if old_running; then
   osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
-  for _ in {1..40}; do pgrep -f "/$APP_NAME/Contents/MacOS/ClamshellAssistant" >/dev/null 2>&1 || break; sleep 0.25; done
-  pgrep -f "/$APP_NAME/Contents/MacOS/ClamshellAssistant" >/dev/null 2>&1 && die "旧版未能正常退出，请手动退出后重试（未安装）。"
+  for _ in {1..40}; do old_running || break; sleep 0.25; done
+  old_running && die "旧版未能正常退出，请手动退出后重试（未安装）。"
   say "    旧版已退出"
 fi
 if [[ "$(sleep_disabled || true)" == "1" ]]; then
