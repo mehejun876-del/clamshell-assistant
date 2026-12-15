@@ -407,14 +407,15 @@ enum ClosedLidSleep: Equatable {
         case .sleep: return "lid closed"
         case .lidOpen: return "lid is open"
         case .externalDisplay: return "lid closed but an external display is active"
-        case .remoteSession: return "lid closed but a UU Remote session is active"
+        case .remoteSession: return "lid closed but a remote desktop session is active"
         }
     }
 }
 func closedLidSleepVerdict(lidClosed: Bool?, externalDisplay: Bool, remoteSession: Bool) -> ClosedLidSleep {
     guard lidClosed == true else { return .lidOpen }
-    if externalDisplay { return .externalDisplay }
+    // 远程优先：外接屏和远程同时存在时按远程处理，结束后走 10 分钟倒计时，拔掉外接屏也不会断开远程（2.1.17）
     if remoteSession { return .remoteSession }
+    if externalDisplay { return .externalDisplay }
     return .sleep
 }
 
@@ -425,13 +426,62 @@ let deferredSleepWindow: TimeInterval = 7200
 /// 挂起期间的兜底复查间隔（主要靠电源断言 / 显示器变化事件）。
 let deferredSleepRecheck: TimeInterval = 30
 func deferrableSleep(_ v: ClosedLidSleep) -> Bool { v == .externalDisplay || v == .remoteSession }
-enum DeferredSleepStep: Equatable { case wait, sleep, cancelLidOpen, expired }
+enum DeferredSleepStep: Equatable { case wait, countdown, sleep, cancelLidOpen, expired }
+/// 2.1.16 的接口：从全新状态走一步（单元测试沿用）。
 func deferredSleepStep(since: Date, now: Date, verdict: ClosedLidSleep) -> DeferredSleepStep {
-    let d = now.timeIntervalSince(since)
-    if d < 0 || d > deferredSleepWindow { return .expired }
+    var s = DeferredSleep(since: since)
+    return stepDeferredSleep(&s, now: now, verdict: verdict)
+}
+
+// MARK: - Remote sessions and the 10-minute countdown (2.1.17)
+
+/// 远程会话结束后，合盖状态下再等这么久才睡（期间重连则清零）。
+let remoteEndSleepDelay: TimeInterval = 600
+
+/// 挂起的合盖睡眠。since：最近一次确认“仍被占用”的时间（2 小时没有任何检查才算过期）。
+struct DeferredSleep: Equatable {
+    var since: Date
+    var remoteSeen = false          // 挂起期间出现过远程会话：结束后走 10 分钟倒计时
+    var remoteEndedAt: Date? = nil  // 倒计时起点
+}
+
+func stepDeferredSleep(_ s: inout DeferredSleep, now: Date, verdict: ClosedLidSleep) -> DeferredSleepStep {
+    if now < s.since { return .expired }
     switch verdict {
-    case .sleep: return .sleep
-    case .lidOpen: return .cancelLidOpen
-    case .externalDisplay, .remoteSession: return .wait
+    case .lidOpen:
+        return .cancelLidOpen
+    case .externalDisplay, .remoteSession:
+        if now.timeIntervalSince(s.since) > deferredSleepWindow { return .expired }   // 期间没有任何检查（睡着 / 关机）
+        if verdict == .remoteSession { s.remoteSeen = true }
+        s.remoteEndedAt = nil
+        s.since = now
+        return .wait
+    case .sleep:
+        guard s.remoteSeen else { return now.timeIntervalSince(s.since) > deferredSleepWindow ? .expired : .sleep }
+        guard let ended = s.remoteEndedAt else { s.remoteEndedAt = now; return .countdown }
+        let left = ended.addingTimeInterval(remoteEndSleepDelay).timeIntervalSince(now)
+        if left > 0 { return .wait }
+        return -left > deferredSleepWindow ? .expired : .sleep
     }
+}
+
+/// 一条电源断言（进程路径、进程名、类型、名称）。
+struct RemoteAssertion: Equatable { var path: String; var process: String; var type: String; var name: String }
+
+/// 已知远程工具的进程名（小写前缀）。
+let remoteToolProcesses = ["uuremote", "screensharingd", "consoleremote", "todesk", "sunlogin", "oray", "teamviewer",
+                           "anydesk", "rustdesk", "parsec", "splashtop", "jump desktop", "remoting_me2me_host",
+                           "chrome remote desktop", "realvnc", "vncserver", "nxserver", "nxnode"]
+/// 只在会话期间持有的断言类型；常驻的“阻止空闲系统睡眠”和 UserIsActive 不算。
+let remoteSessionAssertTypes: Set<String> = ["PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion", "PreventDisplaySleep", "PreventSystemSleep"]
+
+/// 有远程会话时返回工具的进程名。系统自带的 CoreParsec（parsecd，Spotlight 建议）不是 Parsec 远程。
+func remoteSessionTool(_ rows: [RemoteAssertion]) -> String? {
+    for r in rows {
+        if r.path.contains("/CoreParsec.framework/") { continue }
+        let p = r.process.lowercased()
+        guard !p.isEmpty, remoteToolProcesses.contains(where: { p.hasPrefix($0) }) else { continue }
+        if remoteSessionAssertTypes.contains(r.type) { return r.process }
+    }
+    return nil
 }

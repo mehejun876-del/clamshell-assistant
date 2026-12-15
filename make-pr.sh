@@ -51,7 +51,7 @@ git add -A
 if git diff --cached --quiet; then
   say "与 origin/main 相比没有变化"
 else
-  git commit -q -m "合盖助手 $VER：全自动 AI 智能模式、保活租约与崩溃守护、新动画、固定宽度菜单" \
+  git commit -q -m "合盖助手 $VER" -m "$(awk '/^## /{n++; next} n==1' CHANGELOG.md)" \
     -m "AI 智能模式识别 Codex（含 ChatGPT 本机 Work）、Gemini CLI、Antigravity、Kiro、Grok Build 和 AWS Quick；主菜单四项与 1.4.1 一致；Reminal 精简版 Go 源码未改动。详见 CHANGELOG.md 与 docs/DESIGN-V2.md。"
 fi
 say "本地分支 $BRANCH：$(git rev-parse --short HEAD)（目录 $WORK）"

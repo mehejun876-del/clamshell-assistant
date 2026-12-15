@@ -721,3 +721,22 @@ func uuRemoteSessionActive() -> Bool {
     }
     return false
 }
+
+// MARK: - Remote desktop sessions (2.1.17)
+
+/// 读一次当前所有电源断言，交给 remoteSessionTool 判断有没有远程会话。用到时才读，不轮询。
+func activeRemoteSession() -> String? {
+    var ref: Unmanaged<CFDictionary>?
+    guard IOPMCopyAssertionsByProcess(&ref) == kIOReturnSuccess, let cf = ref?.takeRetainedValue() else { return nil }
+    var rows: [RemoteAssertion] = []
+    for (key, value) in cf as NSDictionary {
+        guard let pid = (key as? NSNumber)?.int32Value, let list = value as? [NSDictionary] else { continue }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let path = proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : ""
+        for a in list {
+            let process = (a["Process Name"] as? String) ?? (path as NSString).lastPathComponent
+            rows.append(RemoteAssertion(path: path, process: process, type: (a["AssertType"] as? String) ?? "", name: (a["AssertName"] as? String) ?? ""))
+        }
+    }
+    return remoteSessionTool(rows)
+}

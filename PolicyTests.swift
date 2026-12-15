@@ -421,5 +421,40 @@ func runPolicyTests(_ expect: (Bool, String) -> Void) {
         expect(deferredSleepStep(since: t0, now: t0.addingTimeInterval(60), verdict: .lidOpen) == .cancelLidOpen, "deferred sleep: opening the lid cancels it")
         expect(deferredSleepStep(since: t0, now: t0.addingTimeInterval(7201), verdict: .sleep) == .expired && deferredSleepStep(since: t0, now: t0.addingTimeInterval(-1), verdict: .sleep) == .expired, "deferred sleep: expires after 2 hours")
     }
+
+    // ---- Remote sessions and the 10-minute countdown (2.1.17) --------------------------
+    do {
+        func ra(_ path: String, _ p: String, _ t: String, _ n: String) -> RemoteAssertion { RemoteAssertion(path: path, process: p, type: t, name: n) }
+        let uuIdle = ra("/Applications/UURemote.app/Contents/MacOS/UURemote", "UURemote", "PreventUserIdleSystemSleep", "UURemote Disable Idle System Sleep")
+        let uuWake = ra("/Applications/UURemote.app/Contents/Helpers/UURemoteServer", "UURemoteServer", "UserIsActive", "Wake Up Display")
+        let uuSession = ra("/Applications/UURemote.app/Contents/Helpers/UURemoteServer", "UURemoteServer", "PreventUserIdleDisplaySleep", "UURemote Disable Display Sleep")
+        let screen = ra("/System/Library/CoreServices/RemoteManagement/screensharingd.bundle/Contents/MacOS/screensharingd", "screensharingd", "PreventSystemSleep", "Remote user is connected")
+        let appleParsec = ra("/System/Library/PrivateFrameworks/CoreParsec.framework/parsecd", "parsecd", "PreventUserIdleDisplaySleep", "x")
+        let video = ra("/Applications/IINA.app/Contents/MacOS/IINA", "IINA", "NoDisplaySleepAssertion", "playing")
+        let todesk = ra("/Applications/ToDesk.app/Contents/MacOS/ToDesk_Service", "ToDesk_Service", "NoDisplaySleepAssertion", "x")
+        expect(remoteSessionTool([uuIdle, uuWake]) == nil, "remote: UU's all-day idle / wake assertions are not a session")
+        expect(remoteSessionTool([uuIdle, uuSession]) == "UURemoteServer", "remote: UU session (display assertion)")
+        expect(remoteSessionTool([screen]) == "screensharingd" && remoteSessionTool([todesk]) != nil, "remote: macOS Screen Sharing and other tools")
+        expect(remoteSessionTool([appleParsec, video]) == nil, "remote: Apple's CoreParsec and ordinary apps are not remote sessions")
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        func ts(_ x: Double) -> Date { t0.addingTimeInterval(x) }
+        var s = DeferredSleep(since: t0)
+        expect(stepDeferredSleep(&s, now: ts(10), verdict: .remoteSession) == .wait && s.remoteSeen, "countdown: waits during the remote session")
+        expect(stepDeferredSleep(&s, now: ts(20), verdict: .sleep) == .countdown && s.remoteEndedAt == ts(20), "countdown: starts when the session ends")
+        expect(stepDeferredSleep(&s, now: ts(619), verdict: .sleep) == .wait && stepDeferredSleep(&s, now: ts(620), verdict: .sleep) == .sleep, "countdown: sleeps exactly 10 minutes later")
+        var r = DeferredSleep(since: t0)
+        _ = stepDeferredSleep(&r, now: ts(10), verdict: .remoteSession); _ = stepDeferredSleep(&r, now: ts(20), verdict: .sleep)
+        expect(stepDeferredSleep(&r, now: ts(100), verdict: .remoteSession) == .wait && r.remoteEndedAt == nil, "countdown: reconnecting resets it")
+        expect(stepDeferredSleep(&r, now: ts(200), verdict: .lidOpen) == .cancelLidOpen, "countdown: opening the lid cancels it")
+        expect(stepDeferredSleep(&r, now: ts(100 + 3 * 3600), verdict: .remoteSession) == .expired, "countdown: no check for over 2 hours is stale")
+        var long = DeferredSleep(since: t0)
+        for k in stride(from: 30.0, through: 5 * 3600, by: 30) { _ = stepDeferredSleep(&long, now: ts(k), verdict: .remoteSession) }
+        expect(stepDeferredSleep(&long, now: ts(5 * 3600 + 30), verdict: .sleep) == .countdown, "countdown: a 5-hour remote session still gets it")
+        var disp = DeferredSleep(since: t0)
+        _ = stepDeferredSleep(&disp, now: ts(10), verdict: .externalDisplay)
+        expect(stepDeferredSleep(&disp, now: ts(20), verdict: .sleep) == .sleep, "external display unplugged: sleep at once, no countdown")
+    }
+    expect(closedLidSleepVerdict(lidClosed: true, externalDisplay: true, remoteSession: true) == .remoteSession, "verdict: external display + remote session counts as remote (countdown, never cut the session)")
 }
 #endif
