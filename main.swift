@@ -479,6 +479,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let menu = NSMenu()
     lazy var header = item("", nil)
     lazy var toggle = item("开启合盖运行", #selector(toggleMode))
+    lazy var sleepItem = item("立即睡眠", #selector(sleepNow))
     lazy var refreshItem = item("刷新状态", #selector(refreshMenu))
     lazy var quit = item("退出助手", #selector(quitApp), "q")
 
@@ -624,7 +625,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status.button?.image = image(Look(lidClosed: false, lit: false))
         setHeader("正在读取状态…")
         // 1.4.1 layout unchanged; V2 adds exactly one submenu item and one separator above「退出助手」.
-        [header, .separator(), toggle, refreshItem, .separator(), advancedItem, .separator(), quit].forEach { menu.addItem($0) }
+        [header, .separator(), toggle, sleepItem, refreshItem, .separator(), advancedItem, .separator(), quit].forEach { menu.addItem($0) }
         lockMenuWidths()                                                   // 只在启动时定一次，之后不再变化
         status.menu = menu
         #if SELFTEST
@@ -891,6 +892,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let actionable = !busy && snapshot != nil && lastError == nil
         toggle.isEnabled = actionable
         if let snapshot = snapshot { toggle.title = snapshot.toggleTitle }
+        sleepItem.isEnabled = actionable
         refreshItem.isEnabled = !busy
         updateIcon(snapshot)
         if let error = lastError {
@@ -1449,6 +1451,37 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.runModal()
         #endif
     }
+    @objc func sleepNow() {
+        guard !busy, let state = current, lastError == nil else { return }
+        let previous = intent
+        intent = false
+        timedTestActive = false; autoStopAt = nil; timedSleepAt = nil; deferred = nil
+        sleepCheckPending = false; wasAutoAwake = false
+        if smartMode {
+            suppressed = tracker.keepsAwake(now: clock())
+            if !suppressed { tracker.clearIdle() }
+        }
+        lastWant = false; autoFixes = []; note = nil
+        scheduleDeadline()
+        if state.matches(false) { requestManualSleep() }
+        else { setMode(false, previous: previous, sleepAfterRestore: true) }
+    }
+
+    func requestManualSleep() {
+        guard !busy, current?.matches(false) == true, lastError == nil else { return }
+        EventLog.write("manual sleep: requesting system sleep")
+        worker.async {
+            let result = self.run("/usr/bin/pmset", ["sleepnow"])
+            if result.0 != 0 {
+                DispatchQueue.main.async {
+                    EventLog.write("manual sleep failed: \(result.1)")
+                    let alert = NSAlert(); alert.messageText = "立即睡眠失败"
+                    alert.informativeText = result.1; alert.runModal()
+                }
+            }
+        }
+    }
+
     @objc func toggleMode() {
         guard !busy, let snapshot = presentation, lastError == nil else { return }
         if snapshot.toggleEnables {
@@ -1471,7 +1504,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setMode(snapshot.toggleEnables, previous: previous)
         scheduleDeadline()
     }
-    func setMode(_ enable: Bool, interactive: Bool = true, previous: Bool? = nil) {
+    func setMode(_ enable: Bool, interactive: Bool = true, previous: Bool? = nil, sleepAfterRestore: Bool = false) {
         guard !busy, let before = current, lastError == nil else { return }
         generation += 1
         busy = true; updateMenu()
@@ -1516,6 +1549,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // A failure that needs the user (authorization, a broken install) is not retried automatically.
                 if failed && note != nil { self.autoFixes = Array(repeating: Date(), count: 3) }
                 self.accept(result)
+                if sleepAfterRestore && !failed && !canceled { self.requestManualSleep() }
                 if self.refreshPending { self.refresh() }
                 if failed && interactive && !canceled {
                     let a = NSAlert(); a.messageText = "切换未完成"

@@ -1,5 +1,8 @@
 # 更新日志
 
+## 2.1.18（2026-12-22）
+- 主菜单新增「立即睡眠」。手动点击会关闭合盖保活、取消待睡计时，确认恢复后请求系统睡眠，即使开盖、连接外屏或正在远程也执行。远程会断开，自动睡眠保护不变。
+
 ## 2.1.17（2026-12-15）
 - 新增：远程检测不再只认 UU，覆盖系统屏幕共享、ConsoleRemote、ToDesk、向日葵、TeamViewer、AnyDesk、RustDesk、Parsec、Splashtop、Jump Desktop、Chrome 远程桌面、VNC、NoMachine（依据会话期间才有的电源断言；UU 常驻断言、系统 CoreParsec 不算）。
 - 新增：合盖状态下远程会话结束后，倒计时 10 分钟再 `pmset sleepnow`；期间重连清零，开盖或有新任务取消。「高级选项」显示预计睡眠时间。

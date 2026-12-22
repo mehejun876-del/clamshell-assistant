@@ -15,7 +15,7 @@ func runSelfTests(_ c: Controller) {
     // The 1.4.1 menu items. V2 adds only the「高级选项」submenu item (and one separator),
     // which is checked separately below, so every original assertion keeps its exact list.
     func visibleTitles() -> [String] {
-        c.menu.items.filter { !$0.isSeparatorItem && !$0.isHidden && $0 !== c.advancedItem }.map(\.title)
+        c.menu.items.filter { !$0.isSeparatorItem && !$0.isHidden && $0 !== c.advancedItem && $0 !== c.sleepItem }.map(\.title)
     }
     func hasForbiddenCopy() -> Bool {
         c.menu.items.contains { $0.title.contains("外接") || $0.title.contains("盖子") || $0.title.contains("closed-lid") || $0.title.contains("always-unlocked") || $0.title.contains("完成开启") }
@@ -216,9 +216,9 @@ func runSelfTests(_ c: Controller) {
                         c.lidReader = { false }; c.idleReader = { 0 }; c.externalDisplayReader = { false }; c.remoteSessionReader = { false }
                         c.accept(.success(off)); c.settleAnimation(); writes = 0
                         let titles = c.menu.items.map { $0.isSeparatorItem ? "—" : $0.title }
-                        check(titles == ["正常模式", "—", "开启合盖运行", "刷新状态", "—", "高级选项", "—", "退出助手"],
+                        check(titles == ["正常模式", "—", "开启合盖运行", "立即睡眠", "刷新状态", "—", "高级选项", "—", "退出助手"],
                               "V2 main menu keeps the 1.4.1 order and wording, plus one separator and one submenu above 退出助手: \(titles)")
-                        var original = titles; original.remove(at: 6); original.remove(at: 5)
+                        var original = titles; original.remove(at: 3); original.remove(at: 6); original.remove(at: 5)
                         check(original == ["正常模式", "—", "开启合盖运行", "刷新状态", "—", "退出助手"], "without the two V2 entries the menu is exactly 1.4.1's")
                         check(c.advancedItem.submenu === c.advancedMenu && c.advancedItem.isEnabled && c.advancedItem.view == nil, "advanced entry is a native submenu")
                         let adv = advTitles()
@@ -480,6 +480,10 @@ func runSelfTests(_ c: Controller) {
                         advance(11); c.deadlineFired()
                         c.worker.sync {}
                         check(!c.timedTestActive && c.autoStopAt == nil && sleeps == 0 && c.timedSleepAt == nil, "10s test with lid open skips forced sleep: \(sleeps)")
+                        c.remoteSessionReader = { true }; c.externalDisplayReader = { true }
+                        c.sleepNow(); c.worker.sync {}
+                        check(sleeps == 1 && c.deferred == nil, "manual sleep overrides UU, external display and open lid")
+                        c.remoteSessionReader = { false }
                         c.lidReader = { true }; c.externalDisplayReader = { true }; sleeps = 0
                         c.testTimedSleep(); advance(11); c.deadlineFired(); c.worker.sync {}
                         check(sleeps == 0 && c.timedSleepAt == nil && c.deferredSleepAt != nil, "10s test, lid closed with an external display: sleep deferred: \(sleeps)")
