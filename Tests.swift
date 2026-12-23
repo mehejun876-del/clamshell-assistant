@@ -481,8 +481,9 @@ func runSelfTests(_ c: Controller) {
                         c.worker.sync {}
                         check(!c.timedTestActive && c.autoStopAt == nil && sleeps == 0 && c.timedSleepAt == nil, "10s test with lid open skips forced sleep: \(sleeps)")
                         c.remoteSessionReader = { true }; c.externalDisplayReader = { true }
+                        var disconnected = false; c.disconnectUU = { disconnected = sleeps == 0 }
                         c.sleepNow(); c.worker.sync {}
-                        check(sleeps == 1 && c.deferred == nil, "manual sleep overrides UU, external display and open lid")
+                        check(disconnected && sleeps == 1 && c.deferred == nil, "manual sleep overrides UU, external display and open lid")
                         c.remoteSessionReader = { false }
                         c.lidReader = { true }; c.externalDisplayReader = { true }; sleeps = 0
                         c.testTimedSleep(); advance(11); c.deadlineFired(); c.worker.sync {}
