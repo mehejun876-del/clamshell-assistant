@@ -1467,10 +1467,25 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else { setMode(false, previous: previous, sleepAfterRestore: true) }
     }
 
+    var disconnectUU: () -> Void = {
+        let (code, output) = runCommand("/usr/bin/pgrep", ["-x", "UURemoteServer"])
+        guard code == 0 else { return }
+        for line in output.split(whereSeparator: { $0.isWhitespace }) {
+            guard let pid = Int32(line), pid > 1 else { continue }
+            var buf = [CChar](repeating: 0, count: 4096)
+            guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0,
+                  String(cString: buf) == "/Applications/UURemote.app/Contents/Helpers/UURemoteServer" else { continue }
+            guard kill(pid, SIGTERM) == 0 else { EventLog.write("manual sleep: UU disconnect failed"); continue }
+            for _ in 0..<30 where kill(pid, 0) == 0 { usleep(50000) }
+            EventLog.write(kill(pid, 0) == 0 ? "manual sleep: UU still running" : "manual sleep: UU server exited")
+        }
+    }
+
     func requestManualSleep() {
         guard !busy, current?.matches(false) == true, lastError == nil else { return }
         EventLog.write("manual sleep: requesting system sleep")
         worker.async {
+            self.disconnectUU()
             let result = self.run("/usr/bin/pmset", ["sleepnow"])
             if result.0 != 0 {
                 DispatchQueue.main.async {
